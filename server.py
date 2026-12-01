@@ -29,6 +29,7 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8091"))
 CACHE_TTL = float(os.environ.get("CACHE_TTL", "30"))
 REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "15"))
+MIN_AMOUNT = int(os.environ.get("MIN_AMOUNT", "200"))
 
 CRM_URL = os.environ.get("CRM_URL", "").strip()
 ERP_URL = os.environ.get("ERP_URL", "").strip()
@@ -316,6 +317,12 @@ def build_report() -> dict[str, Any]:
 
     duplicates_merged = len(records) - len(clients)
     clients.sort(key=lambda client: (client["name"], client["amount"]))
+
+    # Amendment: clients whose final amount is below the threshold are not
+    # included in the report. duplicates_merged stays calculated before this
+    # filter, as required by the task.
+    if MIN_AMOUNT > 0:
+        clients = [client for client in clients if client["amount"] >= MIN_AMOUNT]
 
     log(
         "report: "
