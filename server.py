@@ -19,6 +19,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -151,13 +154,186 @@ class UnionFind:
 # Report
 # ---------------------------------------------------------------------------
 
-def build_report() -> dict[str, Any]:
-    """Build the aggregated report.
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
 
-    This is replaced with the source-specific pipeline once the task
-    specification is available. Until then it reports readiness.
+
+def _parse_ts(value: Any) -> datetime:
+    if not value:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(float(str(value).replace(" ", "").replace(",", ".")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _normalize_record(source: str, item: dict[str, Any]) -> dict[str, Any]:
+    if source == "crm":
+        name = str(item.get("name") or "").strip()
+        timestamp = _parse_ts(item.get("updated_at"))
+        amount = _to_int(item.get("amount"))
+        phones = {phone for phone in (normalize_phone(item.get("phone")),) if phone}
+        emails = {email for email in (normalize_email(item.get("email")),) if email}
+    else:
+        name = str(item.get("full_name") or "").strip()
+        timestamp = _parse_ts(item.get("changed"))
+        amount = _to_int(item.get("balance"))
+        contacts = item.get("contacts") or {}
+        phones = {phone for phone in (normalize_phone(value) for value in _as_list(contacts.get("phones"))) if phone}
+        emails = {email for email in (normalize_email(value) for value in _as_list(contacts.get("emails"))) if email}
+    return {
+        "source": source,
+        "name": name,
+        "ts": timestamp,
+        "amount": amount,
+        "phones": phones,
+        "emails": emails,
+    }
+
+
+def _disjoint(sets: list[set[str]]) -> bool:
+    seen: set[str] = set()
+    for values in sets:
+        if seen & values:
+            return False
+        seen |= values
+    return True
+
+
+def detect_service_contacts(records: list[dict[str, Any]]) -> set[str]:
+    """Find contacts shared by 3+ otherwise unrelated records.
+
+    A contact is treated as a service contact when it appears on at least
+    three records and those records do not share any other contact with each
+    other. This keeps duplicate records of the same person (which normally
+    share another contact) from being treated as a shared company contact.
     """
-    return {"status": "ready", "service": "client-merge"}
+    service: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        by_contact: dict[str, list[int]] = defaultdict(list)
+        for index, record in enumerate(records):
+            for contact in (record["phones"] | record["emails"]) - service:
+                by_contact[contact].append(index)
+        for contact, indexes in by_contact.items():
+            if contact in service or len(indexes) < 3:
+                continue
+            other_sets = []
+            for index in indexes:
+                others = ((records[index]["phones"] | records[index]["emails"]) - service) - {contact}
+                if others:
+                    other_sets.append(others)
+            if len(other_sets) < 2 or _disjoint(other_sets):
+                service.add(contact)
+                changed = True
+    return service
+
+
+def build_report() -> dict[str, Any]:
+    if not CRM_URL or not ERP_URL or not SOURCE_TOKEN:
+        raise RuntimeError("CRM_URL, ERP_URL and SOURCE_TOKEN must be configured")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        crm_future = pool.submit(fetch_all_pages, CRM_URL, SOURCE_TOKEN)
+        erp_future = pool.submit(fetch_all_pages, ERP_URL, SOURCE_TOKEN)
+        crm_items = crm_future.result()
+        erp_items = erp_future.result()
+
+    records: list[dict[str, Any]] = []
+    dropped = 0
+
+    for item in crm_items:
+        if str(item.get("status") or "").strip().lower() == "spam":
+            dropped += 1
+            continue
+        record = _normalize_record("crm", item)
+        if not record["phones"] and not record["emails"]:
+            dropped += 1
+            continue
+        records.append(record)
+
+    for item in erp_items:
+        record = _normalize_record("erp", item)
+        if not record["phones"] and not record["emails"]:
+            dropped += 1
+            continue
+        records.append(record)
+
+    service = detect_service_contacts(records)
+    for record in records:
+        record["phones"] -= service
+        record["emails"] -= service
+
+    uf = UnionFind(len(records))
+    by_contact: dict[str, list[int]] = defaultdict(list)
+    for index, record in enumerate(records):
+        for contact in record["phones"] | record["emails"]:
+            by_contact[contact].append(index)
+    for indexes in by_contact.values():
+        first = indexes[0]
+        for other in indexes[1:]:
+            uf.union(first, other)
+
+    groups: dict[int, list[int]] = defaultdict(list)
+    for index in range(len(records)):
+        groups[uf.find(index)].append(index)
+
+    clients: list[dict[str, Any]] = []
+    for indexes in groups.values():
+        members = [records[index] for index in indexes]
+        freshest = max(members, key=lambda record: record["ts"])
+        phones = sorted({phone for record in members for phone in record["phones"]})
+        emails = sorted({email for record in members for email in record["emails"]})
+        amount = sum(record["amount"] for record in members)
+        sources = [source for source in ("crm", "erp") if any(record["source"] == source for record in members)]
+        clients.append({
+            "name": freshest["name"],
+            "phones": phones,
+            "emails": emails,
+            "amount": amount,
+            "sources": sources,
+        })
+
+    duplicates_merged = len(records) - len(clients)
+    clients.sort(key=lambda client: (client["name"], client["amount"]))
+
+    log(
+        "report: "
+        f"crm={len(crm_items)} erp={len(erp_items)} kept={len(records)} "
+        f"dropped={dropped} service={sorted(service)} clients={len(clients)} "
+        f"duplicates={duplicates_merged}"
+    )
+
+    return {
+        "clients": clients,
+        "stats": {
+            "crm_fetched": len(crm_items),
+            "erp_fetched": len(erp_items),
+            "records_dropped": dropped,
+            "duplicates_merged": duplicates_merged,
+            "unique_clients": len(clients),
+        },
+    }
 
 
 def get_report(force: bool = False) -> dict[str, Any]:
