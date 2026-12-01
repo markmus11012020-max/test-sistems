@@ -1,0 +1,19 @@
+[Unit]
+Description=Client merge service (JSON API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user1
+Group=user1
+WorkingDirectory=/opt/sistems
+EnvironmentFile=/opt/sistems/sistems.env
+ExecStart=/usr/bin/python3 /opt/sistems/server.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
